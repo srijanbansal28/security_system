@@ -51,10 +51,12 @@ class EmailSender:
             msg.set_content(body)
 
             if os.path.exists(image_path):
-                import imghdr
                 with open(image_path, "rb") as f:
                     img_data = f.read()
-                    img_type = imghdr.what(None, img_data) or "jpeg"
+                    ext = os.path.splitext(image_path)[1].lower().lstrip(".")
+                    img_type = ext if ext in ("jpeg", "jpg", "png", "gif", "bmp", "webp") else "jpeg"
+                    if img_type == "jpg":
+                        img_type = "jpeg"
                     msg.add_attachment(img_data, maintype="image", subtype=img_type, filename=os.path.basename(image_path))
             else:
                 logger.warning(f"Screenshot not found at {image_path}. Sending email without attachment.")
