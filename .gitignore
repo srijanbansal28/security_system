@@ -48,3 +48,6 @@ datasets/activity/_kaggle_tmp/
 
 # Kaggle credentials (never commit these)
 kaggle.json
+
+# Environment variables
+.env

@@ -58,6 +58,9 @@ alerts:
   debounce_seconds: 3.0          # Min seconds between repeat alerts per track ID
   # Consecutive frame requirement before triggering alert (false positive reduction)
   consecutive_frames_required: 2
+  email:
+    enabled: true
+    target_threats: ["FIRE", "SMOKE", "PISTOL", "KNIFE"]
 
 # --- Overlap / Proximity ---
 overlap:

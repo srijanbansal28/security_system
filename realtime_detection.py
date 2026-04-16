@@ -219,6 +219,7 @@ class DetectionPipeline:
             log_dir=cfg["alerts"]["log_dir"],
             debounce_seconds=cfg["alerts"]["debounce_seconds"],
             consecutive_required=cfg["alerts"]["consecutive_frames_required"],
+            email_cfg=cfg["alerts"].get("email"),
         )
         self.vis = Visualizer()
         self._track_buffers: dict[int, deque] = {}

@@ -37,14 +37,21 @@ class ThreatAlert:
         log_dir: str = "logs",
         debounce_seconds: float = 3.0,
         consecutive_required: int = 3,
+        email_cfg: Optional[dict] = None,
     ):
         self.screenshot_dir = screenshot_dir
         self.log_dir = log_dir
         self.debounce_seconds = debounce_seconds
         self.consecutive_required = consecutive_required
+        self.email_cfg = email_cfg or {}
 
         os.makedirs(screenshot_dir, exist_ok=True)
         os.makedirs(log_dir, exist_ok=True)
+
+        self.email_sender = None
+        if self.email_cfg.get("enabled", False):
+            from utils.email_alert import EmailSender
+            self.email_sender = EmailSender()
 
         # track_id → {"last_alert_time": float, "consecutive": int}
         self._state: dict[str, dict] = {}
@@ -174,3 +181,7 @@ class ThreatAlert:
             track_id,
             save_path,
         )
+
+        # 4. Send Email Alert
+        if self.email_sender and threat_type in self.email_cfg.get("target_threats", []):
+            self.email_sender.send_alert_async(threat_type, float(confidence), save_path)
