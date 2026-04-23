@@ -58,9 +58,25 @@ alerts:
   debounce_seconds: 3.0          # Min seconds between repeat alerts per track ID
   # Consecutive frame requirement before triggering alert (false positive reduction)
   consecutive_frames_required: 2
+  # Admin control: set to false to disable all automatic alerts (emails, calls)
+  auto_alerts_enabled: true
   email:
     enabled: true
     target_threats: ["FIRE", "SMOKE", "PISTOL", "KNIFE"]
+
+  # --- Nearest Police Station (included in PISTOL/gun alerts) ---
+  police_contact:
+    station_name: "Cyber City Police Station"
+    phone: "0124-2581000"
+    emergency: "112"
+    address: "Cyber City, DLF Phase 2, Gurugram, Haryana 122002"
+
+  # --- Nearest Fire Department (included in FIRE/SMOKE alerts) ---
+  fire_department:
+    station_name: "Gurugram Fire Station"
+    phone: "0124-2322436"
+    emergency: "101"
+    address: "Fire Station Road, Sector 29, Gurugram, Haryana 122001"
 
 # --- Overlap / Proximity ---
 overlap:

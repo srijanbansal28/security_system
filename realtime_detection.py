@@ -12,7 +12,7 @@ Run:
     python realtime_detection.py                        # webcam (source=0)
     python realtime_detection.py --source 0             # explicit webcam
     python realtime_detection.py --source "rtsp://..."  # RTSP stream
-    python realtime_detection.py --source video.mp4     # video file
+    python realtime_detection.py --video path/to/vid.mp4  # detect threats from video file
     python realtime_detection.py --dry-run              # no models, test camera only
 
 Press Q to quit.
@@ -138,12 +138,18 @@ class ActivityClassifier:
 
 class ThreadedCapture:
     """
-    Non-blocking camera frame reader.
-    Reads frames in a background thread to avoid inference blocking the camera.
+    Non-blocking frame reader for webcam, RTSP, or video files.
+    - For live sources (webcam/RTSP): drops old frames to keep latency low.
+    - For video files: queues all frames so nothing is skipped.
+    Signals end-of-stream via the `ended` property.
     """
 
-    def __init__(self, source, width: int, height: int, buffer_size: int = 2):
+    def __init__(self, source, width: int, height: int, buffer_size: int = 2,
+                 is_video_file: bool = False):
         self._source = source
+        self._is_video_file = is_video_file
+        self._ended = threading.Event()
+
         # On Windows, try DirectShow backend first to avoid MSMF errors
         if isinstance(source, int):
             self._cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
@@ -155,11 +161,20 @@ class ThreadedCapture:
         if not self._cap.isOpened():
             raise RuntimeError(f"Cannot open video source: {source}")
 
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, buffer_size)
+        # For video files: read metadata before overriding dimensions
+        self._total_frames = int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT)) if is_video_file else -1
+        self._video_fps = self._cap.get(cv2.CAP_PROP_FPS) or 30.0
+        self._video_width = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        self._video_height = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-        self._q: queue.Queue = queue.Queue(maxsize=buffer_size)
+        if not is_video_file:
+            self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            self._cap.set(cv2.CAP_PROP_BUFFERSIZE, buffer_size)
+
+        # For video files use a larger queue so frames aren't dropped
+        q_size = max(buffer_size, 64) if is_video_file else buffer_size
+        self._q: queue.Queue = queue.Queue(maxsize=q_size)
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._reader_loop, daemon=True)
         self._thread.start()
@@ -168,19 +183,33 @@ class ThreadedCapture:
         while not self._stop_event.is_set():
             ret, frame = self._cap.read()
             if not ret:
+                self._ended.set()
                 break
-            if self._q.full():
-                try:
-                    self._q.get_nowait()   # Drop oldest frame
-                except queue.Empty:
-                    pass
-            self._q.put(frame)
+            if self._is_video_file:
+                # For video files, block until space is available so no frames
+                # are ever lost. Use a timeout so we can still check _stop_event.
+                while not self._stop_event.is_set():
+                    try:
+                        self._q.put(frame, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+            else:
+                # For live sources, drop the oldest frame to minimise latency
+                if self._q.full():
+                    try:
+                        self._q.get_nowait()
+                    except queue.Empty:
+                        pass
+                self._q.put(frame)
 
     def read(self) -> tuple[bool, Optional[np.ndarray]]:
         try:
             frame = self._q.get(timeout=2.0)
             return True, frame
         except queue.Empty:
+            if self._ended.is_set():
+                return False, None      # video genuinely finished
             return False, None
 
     def release(self) -> None:
@@ -189,8 +218,25 @@ class ThreadedCapture:
         self._cap.release()
 
     @property
+    def ended(self) -> bool:
+        """True once all frames have been read from a video file."""
+        return self._ended.is_set() and self._q.empty()
+
+    @property
     def fps(self) -> float:
-        return self._cap.get(cv2.CAP_PROP_FPS) or 30.0
+        return self._video_fps
+
+    @property
+    def total_frames(self) -> int:
+        return self._total_frames
+
+    @property
+    def video_width(self) -> int:
+        return self._video_width
+
+    @property
+    def video_height(self) -> int:
+        return self._video_height
 
 
 # =============================================================================
@@ -220,6 +266,9 @@ class DetectionPipeline:
             debounce_seconds=cfg["alerts"]["debounce_seconds"],
             consecutive_required=cfg["alerts"]["consecutive_frames_required"],
             email_cfg=cfg["alerts"].get("email"),
+            police_contact=cfg["alerts"].get("police_contact"),
+            fire_department=cfg["alerts"].get("fire_department"),
+            auto_alerts_enabled=cfg["alerts"].get("auto_alerts_enabled", True),
         )
         self.vis = Visualizer()
         self._track_buffers: dict[int, deque] = {}
@@ -471,15 +520,37 @@ class DetectionPipeline:
 # Main Loop
 # =============================================================================
 
+def _resolve_source(args: argparse.Namespace, cfg: dict) -> tuple:
+    """
+    Determine the input source and whether it is a video file.
+    Returns (source, is_video_file).
+    """
+    is_video_file = False
+
+    # --video takes priority over --source
+    if args.video is not None:
+        video_path = os.path.abspath(args.video)
+        if not os.path.isfile(video_path):
+            logger.error("Video file not found: %s", video_path)
+            sys.exit(1)
+        cfg["camera"]["source"] = video_path
+        is_video_file = True
+    elif args.source is not None:
+        src = args.source
+        if src.isdigit():
+            src = int(src)
+        elif os.path.isfile(src):
+            is_video_file = True
+        cfg["camera"]["source"] = src
+
+    return cfg["camera"]["source"], is_video_file
+
+
 def run(args: argparse.Namespace) -> None:
     with open(args.config, "r") as f:
         cfg = yaml.safe_load(f)
 
-    if args.source is not None:
-        src = args.source
-        if src.isdigit():
-            src = int(src)
-        cfg["camera"]["source"] = src
+    source, is_video_file = _resolve_source(args, cfg)
 
     device_cfg = cfg.get("device", "auto")
     if device_cfg == "auto":
@@ -494,25 +565,50 @@ def run(args: argparse.Namespace) -> None:
     pipeline = DetectionPipeline(cfg=cfg, device=device, dry_run=args.dry_run,
                                   skip_frames=args.skip_frames)
 
+    # Admin control: CLI flag overrides config
+    if args.no_auto_alerts:
+        pipeline.alert_engine.auto_alerts_enabled = False
+        logger.info("Auto alerts DISABLED via --no-auto-alerts flag.")
+    else:
+        state = "ENABLED" if pipeline.alert_engine.auto_alerts_enabled else "DISABLED"
+        logger.info("Auto alerts: %s (press A to toggle at runtime)", state)
+
     cam_cfg = cfg["camera"]
-    logger.info("Opening camera source: %s", cam_cfg["source"])
+    src_label = f"video file: {source}" if is_video_file else f"camera: {source}"
+    logger.info("Opening %s", src_label)
     try:
         cap = ThreadedCapture(
             source=cam_cfg["source"],
             width=cam_cfg["width"],
             height=cam_cfg["height"],
             buffer_size=cam_cfg.get("buffer_size", 2),
+            is_video_file=is_video_file,
         )
     except RuntimeError as e:
-        logger.error("Camera error: %s", e)
+        logger.error("Source error: %s", e)
         sys.exit(1)
 
-    fps_target = cam_cfg.get("fps_target", 30)
+    if is_video_file:
+        logger.info(
+            "Video info — resolution: %dx%d | fps: %.2f | total frames: %d",
+            cap.video_width, cap.video_height, cap.fps, cap.total_frames,
+        )
+
+    # Use video's native FPS for playback pacing; fall back to config target
+    fps_target = cap.fps if is_video_file else cam_cfg.get("fps_target", 30)
     fps_counter = deque(maxlen=30)
     frame_count = 0
+    no_frame_count = 0    # Track consecutive empty reads
+    max_empty_reads = 15  # Give up after this many consecutive empty frames
 
     logger.info("Starting detection loop. Press Q to quit.")
     os.makedirs("alerts", exist_ok=True)
+
+    window_title = (
+        f"Threat Detection — {os.path.basename(str(source))} | Q=Quit | A=Toggle Alerts"
+        if is_video_file
+        else "Real-Time Activity Detection | Q=Quit | A=Toggle Alerts"
+    )
 
     try:
         while True:
@@ -520,10 +616,18 @@ def run(args: argparse.Namespace) -> None:
 
             ret, frame = cap.read()
             if not ret or frame is None:
+                if is_video_file and cap.ended:
+                    logger.info("Video playback finished.")
+                    break
+                no_frame_count += 1
+                if no_frame_count >= max_empty_reads:
+                    logger.warning("Too many empty reads — ending loop.")
+                    break
                 logger.warning("No frame received — waiting...")
                 time.sleep(0.05)
                 continue
 
+            no_frame_count = 0
             frame_count += 1
 
             annotated, threats = pipeline.process(frame)
@@ -533,17 +637,44 @@ def run(args: argparse.Namespace) -> None:
             fps = np.mean(fps_counter)
             Visualizer.draw_fps(annotated, fps)
 
-            Visualizer.draw_info_panel(annotated, {
+            info_dict = {
                 "Device": str(device),
                 "Frame": str(frame_count),
                 "Alerts": str(len(threats)),
-            }, start_y=annotated.shape[0] - 70, x=10)
+                "Auto Alerts": "ON" if pipeline.alert_engine.auto_alerts_enabled else "OFF",
+            }
+            if is_video_file and cap.total_frames > 0:
+                pct = frame_count / cap.total_frames * 100
+                info_dict["Progress"] = f"{pct:.1f}%"
+            Visualizer.draw_info_panel(
+                annotated, info_dict,
+                start_y=annotated.shape[0] - 70, x=10,
+            )
 
-            cv2.imshow("Real-Time Activity Detection | Q=Quit", annotated)
+            cv2.imshow(window_title, annotated)
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q") or key == 27:
                 logger.info("User quit.")
                 break
+            # Toggle auto alerts ON/OFF with A key
+            if key == ord("a") or key == ord("A"):
+                new_state = pipeline.alert_engine.toggle_auto_alerts()
+                state_str = "ENABLED" if new_state else "DISABLED"
+                print(f"\n{'='*40}")
+                print(f"  Auto Alerts: {state_str}")
+                print(f"{'='*40}\n")
+            # Pause / Resume on SPACE when playing a video file
+            if is_video_file and key == ord(" "):
+                logger.info("Paused — press SPACE to resume.")
+                while True:
+                    k = cv2.waitKey(0) & 0xFF
+                    if k == ord(" "):
+                        break
+                    if k == ord("q") or k == 27:
+                        logger.info("User quit while paused.")
+                        cap.release()
+                        cv2.destroyAllWindows()
+                        return
 
             processing_ms = (time.perf_counter() - t_frame_start) * 1000
             target_ms = 1000.0 / fps_target
@@ -572,6 +703,10 @@ def main() -> None:
         help="Camera source: 0 (webcam), 'rtsp://...', or path to video file.",
     )
     parser.add_argument(
+        "--video", default=None, metavar="PATH",
+        help="Path to a video file for threat detection (e.g. --video incident.mp4).",
+    )
+    parser.add_argument(
         "--config", default="configs/detection_config.yaml",
         help="Path to detection config YAML.",
     )
@@ -582,6 +717,10 @@ def main() -> None:
     parser.add_argument(
         "--skip-frames", type=int, default=3,
         help="Run fire/weapon detection every N frames (default=3). Higher = faster FPS.",
+    )
+    parser.add_argument(
+        "--no-auto-alerts", action="store_true",
+        help="Disable automatic email/call alerts. Detection and logging still work.",
     )
     args = parser.parse_args()
     run(args)

@@ -38,12 +38,18 @@ class ThreatAlert:
         debounce_seconds: float = 3.0,
         consecutive_required: int = 3,
         email_cfg: Optional[dict] = None,
+        police_contact: Optional[dict] = None,
+        fire_department: Optional[dict] = None,
+        auto_alerts_enabled: bool = True,
     ):
         self.screenshot_dir = screenshot_dir
         self.log_dir = log_dir
         self.debounce_seconds = debounce_seconds
         self.consecutive_required = consecutive_required
         self.email_cfg = email_cfg or {}
+        self.police_contact = police_contact or {}
+        self.fire_department = fire_department or {}
+        self.auto_alerts_enabled = auto_alerts_enabled
 
         os.makedirs(screenshot_dir, exist_ok=True)
         os.makedirs(log_dir, exist_ok=True)
@@ -109,6 +115,13 @@ class ThreatAlert:
         """Clear all state (call at start of new session)."""
         self._state.clear()
 
+    def toggle_auto_alerts(self) -> bool:
+        """Toggle automatic alerts (emails/calls) ON or OFF. Returns new state."""
+        self.auto_alerts_enabled = not self.auto_alerts_enabled
+        state_str = "ENABLED" if self.auto_alerts_enabled else "DISABLED"
+        logger.info("Auto alerts toggled: %s", state_str)
+        return self.auto_alerts_enabled
+
     # ── Private ───────────────────────────────────────────────────────────────
 
     def _fire_alert(
@@ -132,6 +145,32 @@ class ThreatAlert:
             f"| Time: {timestamp.strftime('%H:%M:%S')}"
             f"{_RESET}\n"
         )
+
+        # 1b. Show nearest police station contact for gun/pistol detections
+        if threat_type == "PISTOL" and self.police_contact:
+            pc = self.police_contact
+            print(
+                f"{Fore.YELLOW}{Style.BRIGHT}"
+                f"🚨 NEAREST POLICE STATION:\n"
+                f"   Station : {pc.get('station_name', 'N/A')}\n"
+                f"   Phone   : {pc.get('phone', 'N/A')}\n"
+                f"   Emergency: {pc.get('emergency', '112')}\n"
+                f"   Address : {pc.get('address', 'N/A')}"
+                f"{_RESET}\n"
+            )
+
+        # 1c. Show nearest fire department contact for fire/smoke detections
+        if threat_type in ("FIRE", "SMOKE") and self.fire_department:
+            fd = self.fire_department
+            print(
+                f"{Fore.RED}{Style.BRIGHT}"
+                f"🔥 NEAREST FIRE DEPARTMENT:\n"
+                f"   Station : {fd.get('station_name', 'N/A')}\n"
+                f"   Phone   : {fd.get('phone', 'N/A')}\n"
+                f"   Emergency: {fd.get('emergency', '101')}\n"
+                f"   Address : {fd.get('address', 'N/A')}"
+                f"{_RESET}\n"
+            )
 
         # 2. Save screenshot
         filename = f"{ts_str}_{threat_type}_id{track_id}.jpg"
@@ -173,6 +212,12 @@ class ThreatAlert:
             "screenshot": save_path,
             **(extra or {}),
         }
+        # Include police contact in log for gun detections
+        if threat_type == "PISTOL" and self.police_contact:
+            event["police_contact"] = self.police_contact
+        # Include fire department in log for fire/smoke detections
+        if threat_type in ("FIRE", "SMOKE") and self.fire_department:
+            event["fire_department"] = self.fire_department
         log_alert(event, log_dir=self.log_dir)
         logger.warning(
             "ALERT fired: %s | conf=%.2f | track=%s | saved=%s",
@@ -182,6 +227,13 @@ class ThreatAlert:
             save_path,
         )
 
-        # 4. Send Email Alert
-        if self.email_sender and threat_type in self.email_cfg.get("target_threats", []):
-            self.email_sender.send_alert_async(threat_type, float(confidence), save_path)
+        # 4. Send Email Alert (only if auto alerts are enabled by admin)
+        if self.auto_alerts_enabled and self.email_sender and threat_type in self.email_cfg.get("target_threats", []):
+            pc = self.police_contact if threat_type == "PISTOL" else None
+            fd = self.fire_department if threat_type in ("FIRE", "SMOKE") else None
+            self.email_sender.send_alert_async(
+                threat_type, float(confidence), save_path,
+                police_contact=pc, fire_department=fd,
+            )
+        elif not self.auto_alerts_enabled:
+            logger.info("Auto alerts DISABLED — skipping email for %s", threat_type)
