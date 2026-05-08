@@ -59,6 +59,16 @@ class ThreatAlert:
             from utils.email_alert import EmailSender
             self.email_sender = EmailSender()
 
+        # SMS sender (configured via .env / Twilio credentials)
+        self.sms_sender = None
+        try:
+            from utils.sms_alert import SMSSender
+            sms = SMSSender()
+            if sms.configured:
+                self.sms_sender = sms
+        except Exception as e:
+            logger.info("SMS alerts not available: %s", e)
+
         # track_id → {"last_alert_time": float, "consecutive": int}
         self._state: dict[str, dict] = {}
 
@@ -237,3 +247,14 @@ class ThreatAlert:
             )
         elif not self.auto_alerts_enabled:
             logger.info("Auto alerts DISABLED — skipping email for %s", threat_type)
+
+        # 5. Send SMS Alert (only if auto alerts are enabled by admin)
+        if self.auto_alerts_enabled and self.sms_sender and threat_type in self.email_cfg.get("target_threats", []):
+            pc = self.police_contact if threat_type == "PISTOL" else None
+            fd = self.fire_department if threat_type in ("FIRE", "SMOKE") else None
+            self.sms_sender.send_alert_async(
+                threat_type, float(confidence),
+                police_contact=pc, fire_department=fd,
+            )
+        elif not self.auto_alerts_enabled:
+            logger.info("Auto alerts DISABLED — skipping SMS for %s", threat_type)
